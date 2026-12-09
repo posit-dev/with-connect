@@ -1,6 +1,7 @@
 import argparse
 import base64
 import hashlib
+import html
 import hmac
 import json
 import os
@@ -841,19 +842,29 @@ def make_bootstrap_jwt(secret: bytes, now: float | None = None) -> str:
     return f"{signing_input}.{b64url(signature)}"
 
 
-def license_reason(body: str) -> str:
+def license_error_message(body: str) -> str:
     """
-    Return the reason from a 402 response body, such as "License Expired".
+    Build the error message for a 402 response from Connect.
 
-    Connect sends a JSON error object; fall back to the raw body otherwise.
+    Connect sends an HTML error page with the reason in <p id="message">
+    (e.g. "License Expired") and an explanation in <p id="detail">. Use
+    those when present; otherwise fall back to the body text.
     """
-    try:
-        error = json.loads(body).get("error")
-    except (ValueError, AttributeError):
-        error = None
-    if isinstance(error, str) and error:
-        return error
-    return body.strip() or "HTTP 402 Payment Required"
+
+    def element(id_: str) -> str | None:
+        match = re.search(rf'<p id="{id_}">(.*?)</p>', body, re.DOTALL)
+        return html.unescape(match.group(1)).strip() if match else None
+
+    reason, detail = element("message"), element("detail")
+    if reason is None and "<" not in body:
+        reason = body.strip()
+    if not reason:
+        reason = "HTTP 402 Payment Required"
+    reason = reason.rstrip(".")
+    return (
+        f"Posit Connect refused the request because of its license: {reason}. "
+        f"{detail or LICENSE_ADVICE}"
+    )
 
 
 def post_bootstrap(server_url: str, token: str) -> dict:
@@ -882,10 +893,7 @@ def post_bootstrap(server_url: str, token: str) -> dict:
             if e.code == 402:
                 # Connect answers 402 Payment Required when its license
                 # doesn't allow use, with the reason in the body
-                raise LicenseError(
-                    f"Posit Connect refused the request because of its license: "
-                    f"{license_reason(body)}. {LICENSE_ADVICE}"
-                )
+                raise LicenseError(license_error_message(body))
             raise RuntimeError(f"HTTP {e.code} from {path}: {body}")
     raise AssertionError("unreachable")
 

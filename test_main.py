@@ -714,30 +714,60 @@ def test_post_bootstrap_raises_on_other_errors():
     assert urlopen.call_count == 1
 
 
+CONNECT_402_PAGE = b"""<!DOCTYPE html>
+<html>
+  <head>
+    <title>Error</title>
+  </head>
+  <body>
+<h1>An error has occurred</h1>
+<p id="message">License Expired</p>
+<p id="detail">Your Posit Connect license has expired. Please contact sales@posit.co &amp; renew.</p>
+  </body>
+</html>
+"""
+
+ADVICE = "Your Posit Connect license may be expired or invalid. Please check your license file."
+
+
 def test_post_bootstrap_402_is_a_license_error():
     bodies = [
-        (b'{"code": 1, "error": "License Expired", "payload": null}', "License Expired"),
-        (b"Trial Expired\n", "Trial Expired"),
-        (b"", "HTTP 402 Payment Required"),
+        (
+            CONNECT_402_PAGE,
+            "Posit Connect refused the request because of its license: License Expired. "
+            "Your Posit Connect license has expired. Please contact sales@posit.co & renew.",
+        ),
+        (
+            b'<p id="message">Trial Expired</p>',
+            f"Posit Connect refused the request because of its license: Trial Expired. {ADVICE}",
+        ),
+        (
+            b"Launcher Feature Denied\n",
+            f"Posit Connect refused the request because of its license: Launcher Feature Denied. {ADVICE}",
+        ),
+        (
+            b"<html>unexpected</html>",
+            f"Posit Connect refused the request because of its license: HTTP 402 Payment Required. {ADVICE}",
+        ),
+        (
+            b"",
+            f"Posit Connect refused the request because of its license: HTTP 402 Payment Required. {ADVICE}",
+        ),
     ]
-    for body, reason in bodies:
+    for body, expected in bodies:
         with patch("urllib.request.urlopen", side_effect=_http_error("u", 402, body)):
             try:
                 main.post_bootstrap("http://localhost:3939", "tok")
                 assert False, "Expected LicenseError"
             except main.LicenseError as e:
-                assert str(e) == (
-                    f"Posit Connect refused the request because of its license: {reason}. "
-                    "Your Posit Connect license may be expired or invalid. "
-                    "Please check your license file."
-                )
+                assert str(e) == expected
 
 
 def test_get_api_key_reports_license_error_unwrapped():
     container = MagicMock()
     container.logs.return_value = b"some log\n"
     stderr = io.StringIO()
-    error = _http_error("u", 402, b'{"error": "License Expired"}')
+    error = _http_error("u", 402, CONNECT_402_PAGE)
     with patch("urllib.request.urlopen", side_effect=error), redirect_stderr(stderr):
         try:
             main.get_api_key("c2VjcmV0", container, "http://localhost:3939")
