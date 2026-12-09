@@ -67,18 +67,27 @@ def test_license_file_with_tilde_expansion():
     assert home_path in result.stderr
 
 
-def test_invalid_license_detection():
+def test_license_warning_does_not_fail_startup():
+    # Connect 2023.09.0 and older log this warning even when they still
+    # serve requests, so the bootstrap 402 is the signal instead
     mock_container = MagicMock()
-    mock_container.logs.return_value = b'time="2025-11-06T13:05:18.790Z" level=warning msg="Unable to obtain a valid license: Your Posit Connect license has expired."'
+    mock_container.logs.return_value = (
+        b'level=warning msg="Unable to obtain a valid license: Your RStudio Connect license has expired."\n'
+        b'level=info msg="Starting HTTP server on :3939"\n'
+    )
 
-    try:
-        main.wait_for_http_server(mock_container, timeout=1.0, poll_interval=0.1)
-        assert False, "Expected RuntimeError to be raised"
-    except RuntimeError as e:
-        assert "Unable to obtain a valid license" in str(e)
-        assert "expired or invalid" in str(e)
-        # run() stops the container when this raises
-        mock_container.stop.assert_not_called()
+    result = main.wait_for_http_server(mock_container, timeout=1.0, poll_interval=0.1)
+
+    assert result is True
+
+
+def test_license_warning_waits_until_timeout():
+    mock_container = MagicMock()
+    mock_container.logs.return_value = b'level=warning msg="Unable to obtain a valid license"\n'
+
+    result = main.wait_for_http_server(mock_container, timeout=0.2, poll_interval=0.05)
+
+    assert result is False
 
 
 def test_valid_license_http_server_starts():
@@ -133,44 +142,6 @@ def test_startup_logs_quiet():
 
     assert result is True
     assert stderr.getvalue() == "Running Posit Connect v2025.09.0\n"
-
-
-def test_invalid_license_logs_not_duplicated():
-    mock_container = MagicMock()
-    mock_container.logs.return_value = b'Starting Posit Connect v2025.09.0\nlevel=warning msg="Unable to obtain a valid license"\n'
-    stderr = io.StringIO()
-
-    with redirect_stderr(stderr):
-        try:
-            main.wait_for_http_server(
-                mock_container,
-                timeout=1.0,
-                poll_interval=0.01,
-                startup_logs=main.ContainerLogs(mock_container),
-            )
-            assert False, "Expected RuntimeError to be raised"
-        except RuntimeError as e:
-            assert "Unable to obtain a valid license" in str(e)
-
-    output = stderr.getvalue()
-    assert output.count("Unable to obtain a valid license") == 1
-    assert output.count("Starting Posit Connect") == 1
-    assert "Container logs" not in output
-
-
-def test_invalid_license_quiet_dumps_logs():
-    mock_container = MagicMock()
-    mock_container.logs.return_value = b'level=warning msg="Unable to obtain a valid license"'
-    stderr = io.StringIO()
-
-    with redirect_stderr(stderr):
-        try:
-            main.wait_for_http_server(mock_container, timeout=1.0, poll_interval=0.01)
-            assert False, "Expected RuntimeError to be raised"
-        except RuntimeError:
-            pass
-
-    assert stderr.getvalue() == '\nContainer logs:\nlevel=warning msg="Unable to obtain a valid license"\n'
 
 
 def test_container_logs_dump_prints_only_unseen_lines():
@@ -743,6 +714,40 @@ def test_post_bootstrap_raises_on_other_errors():
     assert urlopen.call_count == 1
 
 
+def test_post_bootstrap_402_is_a_license_error():
+    bodies = [
+        (b'{"code": 1, "error": "License Expired", "payload": null}', "License Expired"),
+        (b"Trial Expired\n", "Trial Expired"),
+        (b"", "HTTP 402 Payment Required"),
+    ]
+    for body, reason in bodies:
+        with patch("urllib.request.urlopen", side_effect=_http_error("u", 402, body)):
+            try:
+                main.post_bootstrap("http://localhost:3939", "tok")
+                assert False, "Expected LicenseError"
+            except main.LicenseError as e:
+                assert str(e) == (
+                    f"Posit Connect refused the request because of its license: {reason}. "
+                    "Your Posit Connect license may be expired or invalid. "
+                    "Please check your license file."
+                )
+
+
+def test_get_api_key_reports_license_error_unwrapped():
+    container = MagicMock()
+    container.logs.return_value = b"some log\n"
+    stderr = io.StringIO()
+    error = _http_error("u", 402, b'{"error": "License Expired"}')
+    with patch("urllib.request.urlopen", side_effect=error), redirect_stderr(stderr):
+        try:
+            main.get_api_key("c2VjcmV0", container, "http://localhost:3939")
+            assert False, "Expected LicenseError"
+        except main.LicenseError as e:
+            assert "Failed to bootstrap" not in str(e)
+            assert "License Expired" in str(e)
+    assert "some log" in stderr.getvalue()
+
+
 
 def run_with_client(client, *args, port_free=True):
     """Run run() against a mock Docker client, expecting a RuntimeError."""
@@ -864,6 +869,35 @@ def test_explicit_port_used_even_if_taken():
 
     assert client.containers.create.call_args.kwargs["ports"] == {"3939/tcp": 3939}
     assert "Waiting for port 3939 to open" in stderr
+
+
+def run_until_http_server_wait(logs):
+    """Run until the wait for the HTTP server times out; return the error."""
+    client = MagicMock()
+    container = client.containers.create.return_value
+    container.logs.return_value = logs
+    with (
+        patch.object(main, "is_port_open", return_value=True),
+        patch.object(main, "wait_for_http_server", return_value=False),
+        redirect_stderr(io.StringIO()),
+    ):
+        return run_with_client(client)
+
+
+def test_startup_timeout_mentions_license_warning():
+    message = run_until_http_server_wait(
+        b'level=warning msg="Unable to obtain a valid license: license file not found"\n'
+    )
+
+    assert message.startswith("Posit Connect did not log HTTP server start within 60 seconds.")
+    assert 'Connect logged "Unable to obtain a valid license"' in message
+    assert "Please check your license file." in message
+
+
+def test_startup_timeout_without_license_warning():
+    message = run_until_http_server_wait(b"Starting Posit Connect v2025.09.0\n")
+
+    assert message == "Posit Connect did not log HTTP server start within 60 seconds."
 
 
 def test_published_port_without_binding_is_an_error():
@@ -1043,8 +1077,11 @@ if __name__ == "__main__":
     test_license_file_with_tilde_expansion()
     print("✓ test_license_file_with_tilde_expansion passed")
 
-    test_invalid_license_detection()
-    print("✓ test_invalid_license_detection passed")
+    test_license_warning_does_not_fail_startup()
+    print("✓ test_license_warning_does_not_fail_startup passed")
+
+    test_license_warning_waits_until_timeout()
+    print("✓ test_license_warning_waits_until_timeout passed")
 
     test_valid_license_http_server_starts()
     print("✓ test_valid_license_http_server_starts passed")
@@ -1055,11 +1092,7 @@ if __name__ == "__main__":
     test_startup_logs_quiet()
     print("✓ test_startup_logs_quiet passed")
 
-    test_invalid_license_logs_not_duplicated()
-    print("✓ test_invalid_license_logs_not_duplicated passed")
 
-    test_invalid_license_quiet_dumps_logs()
-    print("✓ test_invalid_license_quiet_dumps_logs passed")
 
     test_container_logs_dump_prints_only_unseen_lines()
     print("✓ test_container_logs_dump_prints_only_unseen_lines passed")
@@ -1214,6 +1247,12 @@ if __name__ == "__main__":
     test_post_bootstrap_raises_on_other_errors()
     print("✓ test_post_bootstrap_raises_on_other_errors passed")
 
+    test_post_bootstrap_402_is_a_license_error()
+    print("✓ test_post_bootstrap_402_is_a_license_error passed")
+
+    test_get_api_key_reports_license_error_unwrapped()
+    print("✓ test_get_api_key_reports_license_error_unwrapped passed")
+
     test_container_create_error_is_reported()
     print("✓ test_container_create_error_is_reported passed")
 
@@ -1237,6 +1276,12 @@ if __name__ == "__main__":
 
     test_explicit_port_used_even_if_taken()
     print("✓ test_explicit_port_used_even_if_taken passed")
+
+    test_startup_timeout_mentions_license_warning()
+    print("✓ test_startup_timeout_mentions_license_warning passed")
+
+    test_startup_timeout_without_license_warning()
+    print("✓ test_startup_timeout_without_license_warning passed")
 
     test_published_port_without_binding_is_an_error()
     print("✓ test_published_port_without_binding_is_an_error passed")
