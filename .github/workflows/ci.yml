@@ -36,7 +36,7 @@ jobs:
       - name: Test with-connect action (single line)
         uses: ./
         with:
-          license: ${{ secrets.CONNECT_LICENSE }}
+          license: ${{ secrets.CONNECT_LICENSE_TESTING }}
           # If this were not quoted before running, $CONNECT_API_KEY
           # would evaluate before with-connect defines it.
           command: 'curl -f -H "Authorization: Key $CONNECT_API_KEY" $CONNECT_SERVER/__api__/v1/content'
@@ -44,7 +44,7 @@ jobs:
       - name: Test with-connect action (multiline, different quoting)
         uses: ./
         with:
-          license: ${{ secrets.CONNECT_LICENSE }}
+          license: ${{ secrets.CONNECT_LICENSE_TESTING }}
           command: |
             set -euo pipefail
             echo "Testing multiline command with various quote types"
@@ -68,7 +68,7 @@ jobs:
         uses: ./
         with:
           version: 2024.08.0
-          license: ${{ secrets.CONNECT_LICENSE }}
+          license: ${{ secrets.CONNECT_LICENSE_TESTING }}
 
       - name: Verify outputs are set
         run: |
@@ -121,7 +121,7 @@ jobs:
         uses: astral-sh/setup-uv@v7
 
       - name: Create license file
-        run: echo "${{ secrets.CONNECT_LICENSE }}" > rstudio-connect.lic
+        run: echo "${{ secrets.CONNECT_LICENSE_TESTING }}" > rstudio-connect.lic
 
       - name: Install with-connect
         run: uv tool install .
@@ -163,5 +163,5 @@ jobs:
         uses: ./
         with:
           version: ${{ matrix.version }}
-          license: ${{ secrets.CONNECT_LICENSE }}
+          license: ${{ secrets.CONNECT_LICENSE_TESTING }}
           command: 'curl -f -H "Authorization: Key $CONNECT_API_KEY" $CONNECT_SERVER/__api__/v1/content'
