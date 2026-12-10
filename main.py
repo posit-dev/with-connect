@@ -1,6 +1,7 @@
 import argparse
 import base64
 import hashlib
+import html
 import hmac
 import json
 import os
@@ -442,8 +443,8 @@ def run() -> int:
     1. Parse arguments and validate file paths
     2. Ensure Docker image is available
     3. Start Connect container with license and optional config
-    4. Wait for Connect to start and validate license
-    5. Bootstrap and retrieve API key
+    4. Wait for Connect to start
+    5. Bootstrap and retrieve API key (a 402 here means the license is unusable)
     6. Execute user command with CONNECT_API_KEY and CONNECT_SERVER set
     7. Stop container and exit with command's exit code
     """
@@ -563,9 +564,14 @@ def run() -> int:
             startup_logs.dump()
             if container.status in ("exited", "dead"):
                 raise RuntimeError(
-                    f"Posit Connect container exited before port {port} opened."
+                    startup_error(
+                        f"Posit Connect container exited before port {port} opened.",
+                        container,
+                    )
                 )
-            raise RuntimeError("Posit Connect did not start within 60 seconds.")
+            raise RuntimeError(
+                startup_error("Posit Connect did not start within 60 seconds.", container)
+            )
 
         print("Waiting for HTTP server to start...", file=sys.stderr)
         if not wait_for_http_server(
@@ -573,7 +579,10 @@ def run() -> int:
         ):
             startup_logs.dump()
             raise RuntimeError(
-                "Posit Connect did not log HTTP server start within 60 seconds."
+                startup_error(
+                    "Posit Connect did not log HTTP server start within 60 seconds.",
+                    container,
+                )
             )
 
         api_key = get_api_key(bootstrap_secret, container, server_url, startup_logs)
@@ -740,6 +749,34 @@ class ContainerLogs:
         print(text, end="" if text.endswith("\n") else "\n", file=sys.stderr, flush=True)
 
 
+LICENSE_WARNING = "Unable to obtain a valid license"
+LICENSE_ADVICE = (
+    "Your Posit Connect license may be expired or invalid. Please check your license file."
+)
+
+
+class LicenseError(RuntimeError):
+    """Connect refused a request because its license doesn't allow use."""
+
+
+def startup_error(message: str, container) -> str:
+    """
+    Return a startup failure message, mentioning the license if Connect
+    logged a license warning.
+
+    The warning alone doesn't fail startup: older Connect versions log it
+    even when they would still serve requests. But if Connect never started,
+    a missing or unreadable license is a likely cause.
+    """
+    try:
+        logs = container.logs().decode("utf-8", errors="replace")
+    except Exception:
+        return message
+    if LICENSE_WARNING in logs:
+        return f"{message} Connect logged \"{LICENSE_WARNING}\". {LICENSE_ADVICE}"
+    return message
+
+
 def wait_for_http_server(
     container,
     timeout: float = 60.0,
@@ -769,12 +806,6 @@ def wait_for_http_server(
             version = extract_server_version(logs)
             if version:
                 print(f"Running Posit Connect v{version}", file=sys.stderr)
-
-        if "Unable to obtain a valid license" in logs:
-            startup_logs.dump()
-            raise RuntimeError(
-                "Unable to obtain a valid license. Your Posit Connect license may be expired or invalid. Please check your license file."
-            )
 
         if "Starting HTTP server on" in logs and ":3939" in logs:
             return True
@@ -811,6 +842,31 @@ def make_bootstrap_jwt(secret: bytes, now: float | None = None) -> str:
     return f"{signing_input}.{b64url(signature)}"
 
 
+def license_error_message(body: str) -> str:
+    """
+    Build the error message for a 402 response from Connect.
+
+    Connect sends an HTML error page with the reason in <p id="message">
+    (e.g. "License Expired") and an explanation in <p id="detail">. Use
+    those when present; otherwise fall back to the body text.
+    """
+
+    def element(id_: str) -> str | None:
+        match = re.search(rf'<p id="{id_}">(.*?)</p>', body, re.DOTALL)
+        return html.unescape(match.group(1)).strip() if match else None
+
+    reason, detail = element("message"), element("detail")
+    if reason is None and "<" not in body:
+        reason = body.strip()
+    if not reason:
+        reason = "HTTP 402 Payment Required"
+    reason = reason.rstrip(".")
+    return (
+        f"Posit Connect refused the request because of its license: {reason}. "
+        f"{detail or LICENSE_ADVICE}"
+    )
+
+
 def post_bootstrap(server_url: str, token: str) -> dict:
     """
     POST to Connect's bootstrap endpoint and return the decoded JSON response.
@@ -834,6 +890,10 @@ def post_bootstrap(server_url: str, token: str) -> dict:
             if e.code == 404 and path == "v1/bootstrap":
                 continue
             body = e.read().decode("utf-8", errors="replace")
+            if e.code == 402:
+                # Connect answers 402 Payment Required when its license
+                # doesn't allow use, with the reason in the body
+                raise LicenseError(license_error_message(body))
             raise RuntimeError(f"HTTP {e.code} from {path}: {body}")
     raise AssertionError("unreachable")
 
@@ -863,6 +923,9 @@ def get_api_key(
         if not api_key:
             raise RuntimeError(f"Bootstrap returned unexpected response: {response}")
         return api_key
+    except LicenseError:
+        startup_logs.dump()
+        raise
     except Exception as e:
         startup_logs.dump()
         raise RuntimeError(f"Failed to bootstrap Connect and retrieve API key: {e}")
