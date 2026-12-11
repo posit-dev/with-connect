@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -340,7 +341,9 @@ def parse_image_spec(image: str) -> tuple[str, str, bool]:
         return (image, "latest", True)
 
 
-def build_container_env(bootstrap_secret: str, env_vars: list[str] | None) -> dict[str, str]:
+def build_container_env(
+    bootstrap_secret: str, env_vars: list[str] | None, *, custom_config: bool = False
+) -> dict[str, str]:
     """
     Build the container environment: bootstrap and logging settings first,
     then user-provided KEY=VALUE env vars, which override them.
@@ -358,6 +361,9 @@ def build_container_env(bootstrap_secret: str, env_vars: list[str] | None) -> di
         "CONNECT_LOGGING_SERVICELOG": "STDOUT",
         "CONNECT_LOGGING_SERVICELOGLEVEL": "INFO",
     }
+    if not custom_config:
+        # The deployment user must be confirmed before Connect can issue its key.
+        container_env["CONNECT_SERVER_ALLOWCONFIRMEDUSERS"] = "true"
     if env_vars:
         for env_var in env_vars:
             if "=" in env_var:
@@ -516,7 +522,9 @@ def run() -> int:
             )
         )
 
-    container_env = build_container_env(bootstrap_secret, args.env_vars)
+    container_env = build_container_env(
+        bootstrap_secret, args.env_vars, custom_config=bool(args.config)
+    )
     port = args.port
     if port is None and is_port_free(DEFAULT_PORT):
         port = DEFAULT_PORT
@@ -838,6 +846,70 @@ def post_bootstrap(server_url: str, token: str) -> dict:
     raise AssertionError("unreachable")
 
 
+def create_deployment_key(server_url: str, bootstrap_key: str) -> str:
+    """Create a confirmed administrator and return its API key."""
+    def request_json(path: str, body: dict[str, str | bool] | None = None) -> dict:
+        request = urllib.request.Request(
+            f"{server_url.rstrip('/')}/__api__/{path}",
+            data=json.dumps(body).encode("utf-8") if body is not None else None,
+            headers={
+                "Authorization": f"Key {bootstrap_key}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = json.loads(response.read())
+        except urllib.error.HTTPError as e:
+            e.close()
+            hint = ""
+            if path.endswith("/keys") and e.code == 403:
+                hint = " Check Authentication.AdminsCanIssueAPIKeys."
+            elif path == "v1/users" and e.code == 400:
+                hint = " Check the authentication provider and Server.AllowConfirmedUsers."
+            raise RuntimeError(f"HTTP {e.code} from {path}.{hint}") from e
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Unexpected response from {path}")
+        return payload
+
+    def post(path: str, body: dict[str, str | bool], response_field: str) -> str:
+        value = request_json(path, body).get(response_field)
+        if not isinstance(value, str) or not value:
+            raise RuntimeError(f"Response from {path} is missing {response_field}")
+        return value
+
+    auth = request_json("server_settings").get("authentication")
+    if not isinstance(auth, dict) or any(
+        not isinstance(auth.get(field), bool)
+        for field in ("external_user_id", "external_user_search")
+    ):
+        raise RuntimeError("Server settings are missing authentication capabilities")
+    if auth["external_user_search"]:
+        raise RuntimeError(
+            "The authentication provider requires an existing external user; "
+            "with-connect cannot create a deployment user automatically"
+        )
+
+    username = f"with_connect_{secrets.token_hex(6)}"
+    user = {
+        "username": username,
+        "first_name": "with-connect",
+        "email": f"{username}@example.invalid",
+        "user_role": "administrator",
+        "password": secrets.token_urlsafe(32),
+        "__confirmed": True,
+    }
+    if auth["external_user_id"]:
+        user["external_id"] = secrets.token_urlsafe(32)
+    user_guid = post(
+        "v1/users",
+        user,
+        "guid",
+    )
+    return post(f"v1/users/{user_guid}/keys", {"name": "with-connect"}, "key")
+
+
 def get_api_key(
     bootstrap_secret: str,
     container,
@@ -847,9 +919,9 @@ def get_api_key(
     """
     Bootstrap Connect and retrieve an API key.
 
-    Uses Connect's bootstrap endpoint with a JWT generated from the bootstrap
-    secret to create and retrieve an API key. This key is used to authenticate
-    commands run against the Connect instance. Requires Connect 2022.10.0+.
+    A legacy response already contains a user key. An expiry in the response
+    identifies a bootstrap principal key, which can provision a deployment user.
+    Requires Connect 2022.10.0+.
     On failure, prints the container logs not already shown by startup_logs.
     """
     if startup_logs is None:
@@ -860,8 +932,10 @@ def get_api_key(
         response = post_bootstrap(server_url, make_bootstrap_jwt(secret_bytes))
 
         api_key = response.get("api_key") if isinstance(response, dict) else None
-        if not api_key:
-            raise RuntimeError(f"Bootstrap returned unexpected response: {response}")
+        if not isinstance(api_key, str) or not api_key:
+            raise RuntimeError("Bootstrap response is missing api_key")
+        if "expires" in response:
+            return create_deployment_key(server_url, api_key)
         return api_key
     except Exception as e:
         startup_logs.dump()
