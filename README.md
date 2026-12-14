@@ -60,12 +60,12 @@ with-connect -- bash -c 'curl -f -H "Authorization: Key $CONNECT_API_KEY" $CONNE
 Without `bash -c`, the environment variables would be evaluated before `with-connect` defines them.
 
 When Connect returns a short-lived bootstrap key, with-connect creates an
-administrator and uses that user's API key. This requires an authentication
-provider that accepts user creation through the API and
-`Authentication.AdminsCanIssueAPIKeys = true`. LDAP and other providers that
-require an external user search cannot create the generated user this way.
-For providers that require an external user ID, with-connect generates one for
-the deployment user.
+administrator and uses that user's API key. The authentication provider must
+allow user creation through the API, and
+`Authentication.AdminsCanIssueAPIKeys` must be `true`. If the provider requires
+an external user search, such as LDAP with search enabled, with-connect stops
+with an error. For providers that allow user creation and require an external
+user ID, with-connect generates one.
 
 For the default configuration, with-connect enables creation of confirmed
 users. If you provide `--config`, set `Server.AllowConfirmedUsers = true` in

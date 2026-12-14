@@ -805,15 +805,23 @@ def test_bootstrap_principal_provisions_external_id_when_required():
 
 
 def test_bootstrap_principal_rejects_external_user_search():
-    response = {"authentication": {"external_user_id": True, "external_user_search": True}}
-    with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(response).encode())) as urlopen:
+    responses = [
+        {"api_key": "bootstrap-key", "expires": "2026-12-09T18:00:00Z"},
+        {"authentication": {"external_user_id": True, "external_user_search": True}},
+    ]
+    container = MagicMock()
+    container.logs.return_value = b""
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[io.BytesIO(json.dumps(response).encode()) for response in responses],
+    ) as urlopen:
         try:
-            main.create_deployment_key("http://localhost:3939", "bootstrap-key")
+            main.get_api_key("c2VjcmV0", container, "http://localhost:3939")
         except RuntimeError as e:
             assert "requires an existing external user" in str(e)
         else:
             raise AssertionError("Expected external search to be rejected")
-    assert urlopen.call_count == 1
+    assert urlopen.call_count == 2
 
 
 def test_bootstrap_principal_rejects_missing_authentication_capabilities():

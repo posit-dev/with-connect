@@ -165,3 +165,25 @@ jobs:
           version: ${{ matrix.version }}
           license: ${{ secrets.CONNECT_LICENSE }}
           command: 'curl -f -H "Authorization: Key $CONNECT_API_KEY" $CONNECT_SERVER/__api__/v1/content'
+
+  test-bootstrap-principal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Deploy as the generated user in principal mode
+        uses: ./
+        with:
+          image: ${{ vars.CONNECT_PRINCIPAL_TEST_IMAGE || 'ghcr.io/posit-dev/connect-preview:daily' }}
+          license: ${{ secrets.CONNECT_LICENSE }}
+          env: CONNECT_EARLYACCESS_BOOTSTRAPPRINCIPAL=true
+          command: |
+            set -euo pipefail
+            owner=$(curl -fsS -H "Authorization: Key $CONNECT_API_KEY" "$CONNECT_SERVER/__api__/v1/user" |
+              jq -er 'select(.username | startswith("with_connect_")) | .guid')
+            site=$(mktemp -d)
+            trap 'rm -rf "$site"' EXIT
+            printf '<h1>Bootstrap deployment test</h1>\n' > "$site/index.html"
+            uvx --from rsconnect-python rsconnect deploy html "$site/index.html"
+            curl -fsS -H "Authorization: Key $CONNECT_API_KEY" "$CONNECT_SERVER/__api__/v1/content" |
+              jq -e --arg owner "$owner" 'length == 1 and .[0].owner_guid == $owner and .[0].bundle_id != null'
