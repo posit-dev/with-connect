@@ -51,9 +51,6 @@ runs:
     - name: Set up uv
       uses: astral-sh/setup-uv@v7
       with:
-        # The action installs only with-connect, so a cache saves little.
-        # With caching on, setup-uv keys the cache on Python lockfiles in the
-        # caller's workspace, and warns when there are none (e.g. R packages).
         enable-cache: false
 
     - name: Install with-connect
