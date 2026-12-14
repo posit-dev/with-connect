@@ -62,6 +62,8 @@ runs:
     - name: Run command
       id: run
       shell: bash
+      env:
+        CONNECT_COMMAND: ${{ inputs.command }}
       run: |
         DOCKER_ARGS=""
         if [ -n "${{ inputs.docker-timeout }}" ]; then
@@ -98,12 +100,10 @@ runs:
         fi
 
         # Check if command is provided
-        if [ -z "${{ inputs.command }}" ]; then
+        if [ -z "$CONNECT_COMMAND" ]; then
           # Start-only mode: output is already in KEY=value format
           with-connect $ARGS >> $GITHUB_OUTPUT
         else
           # Run with command
-          with-connect $ARGS -- bash <<'SCRIPT'
-        ${{ inputs.command }}
-        SCRIPT
+          with-connect $ARGS -- bash <<< "$CONNECT_COMMAND"
         fi
