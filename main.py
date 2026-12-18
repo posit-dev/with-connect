@@ -116,6 +116,11 @@ def parse_args():
         help="Environment variables to pass to Docker container (format: KEY=VALUE)",
     )
     parser.add_argument(
+        "--skip-bootstrap",
+        action="store_true",
+        help="Wait for Connect to start without creating a user or supplying CONNECT_API_KEY",
+    )
+    parser.add_argument(
         "--quiet",
         action="store_true",
         help="Suppress image pull progress and the Connect logs shown while Connect starts",
@@ -343,7 +348,7 @@ def parse_image_spec(image: str) -> tuple[str, str, bool]:
 
 
 def build_container_env(
-    bootstrap_secret: str, env_vars: list[str] | None, *, custom_config: bool = False
+    bootstrap_secret: str | None, env_vars: list[str] | None, *, custom_config: bool = False
 ) -> dict[str, str]:
     """
     Build the container environment: bootstrap and logging settings first,
@@ -356,15 +361,15 @@ def build_container_env(
     precedence over the config file.
     """
     container_env = {
-        # "CONNECT_TENSORFLOW_ENABLED": "false",
-        "CONNECT_BOOTSTRAP_ENABLED": "true",
-        "CONNECT_BOOTSTRAP_SECRETKEY": bootstrap_secret,
         "CONNECT_LOGGING_SERVICELOG": "STDOUT",
         "CONNECT_LOGGING_SERVICELOGLEVEL": "INFO",
     }
-    if not custom_config:
-        # The deployment user must be confirmed before Connect can issue its key.
-        container_env["CONNECT_SERVER_ALLOWCONFIRMEDUSERS"] = "true"
+    if bootstrap_secret is not None:
+        container_env["CONNECT_BOOTSTRAP_ENABLED"] = "true"
+        container_env["CONNECT_BOOTSTRAP_SECRETKEY"] = bootstrap_secret
+        if not custom_config:
+            # The deployment user must be confirmed before Connect can issue its key.
+            container_env["CONNECT_SERVER_ALLOWCONFIRMEDUSERS"] = "true"
     if env_vars:
         for env_var in env_vars:
             if "=" in env_var:
@@ -500,7 +505,9 @@ def run() -> int:
         base_image, tag = get_docker_tag(args.version)
     image_name = f"{base_image}:{tag}"
 
-    bootstrap_secret = base64.b64encode(os.urandom(32)).decode("utf-8")
+    bootstrap_secret = None
+    if not args.skip_bootstrap:
+        bootstrap_secret = base64.b64encode(os.urandom(32)).decode("utf-8")
 
     ensure_image(client, base_image, tag, args.version, args.quiet)
 
@@ -593,17 +600,19 @@ def run() -> int:
                 )
             )
 
-        api_key = get_api_key(bootstrap_secret, container, server_url, startup_logs)
+        api_key = None
+        if bootstrap_secret is not None:
+            api_key = get_api_key(bootstrap_secret, container, server_url, startup_logs)
 
         # Execute user command if provided
         exit_code = 0
         if args.command:
             try:
-                env = {
-                    **os.environ,
-                    "CONNECT_API_KEY": api_key,
-                    "CONNECT_SERVER": server_url,
-                }
+                env = {**os.environ, "CONNECT_SERVER": server_url}
+                if api_key is None:
+                    env.pop("CONNECT_API_KEY", None)
+                else:
+                    env["CONNECT_API_KEY"] = api_key
                 result = subprocess.run(args.command, check=True, env=env)
                 exit_code = result.returncode
             except subprocess.CalledProcessError as e:
@@ -616,7 +625,8 @@ def run() -> int:
                 exit_code = 126
         else:
             # Start-only mode: output credentials and keep container running
-            print(f"CONNECT_API_KEY={api_key}")
+            if api_key is not None:
+                print(f"CONNECT_API_KEY={api_key}")
             print(f"CONNECT_SERVER={server_url}")
             print(f"CONTAINER_ID={container.id}")
             stop_container = False

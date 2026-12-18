@@ -49,7 +49,7 @@ Execute a command against the running Connect instance:
 with-connect -- rsconnect deploy manifest .
 ```
 
-Commands after `--` are executed with `CONNECT_API_KEY` and `CONNECT_SERVER` environment variables set.
+By default, commands after `--` are executed with `CONNECT_API_KEY` and `CONNECT_SERVER` environment variables set.
 
 **Important:** When using the CLI, if you need to run multiple commands or reference the `CONNECT_API_KEY` and `CONNECT_SERVER` environment variables, you must wrap your command in `bash -c` with single quotes:
 
@@ -72,6 +72,14 @@ users. If you provide `--config`, set `Server.AllowConfirmedUsers = true` in
 that file for password authentication. You can also set it with
 `-e CONNECT_SERVER_ALLOWCONFIRMEDUSERS=true`.
 
+If your workflow manages its own credentials, use `--skip-bootstrap` or set
+the action input `skip-bootstrap: true`. With this option, with-connect waits
+for the HTTP server to start and leaves the bootstrap and user confirmation
+settings to your configuration. It does not create a user or an API key.
+Start-only mode prints only `CONNECT_SERVER` and `CONTAINER_ID`. Commands
+receive `CONNECT_SERVER` without an inherited `CONNECT_API_KEY`. Supply your
+credentials in the command if necessary.
+
 ### Options
 
 | Option        | Default                 | Description                                                                                                          |
@@ -80,6 +88,7 @@ that file for password authentication. You can also set it with
 | `--license`   | `./rstudio-connect.lic` | Path to license file. This file must exist and be a valid Connect license.                                           |
 | `--image`     |                         | Container image to use, including tag (e.g., `posit/connect:2025.12.0`). Overrides `--version`.                      |
 | `--config`    |                         | Path to optional rstudio-connect.gcfg configuration file                                                             |
+| `--skip-bootstrap` | `false` | Start Connect without requesting an API key. |
 | `--port`      | `3939`                  | Port to map the Connect container to. If not given and 3939 is in use, a free port is chosen, so multiple Connect instances can run at once. `CONNECT_SERVER` has the port in use. |
 | `-e`, `--env` |                         | Environment variables to pass to the Docker container (format: KEY=VALUE). Can be specified multiple times.          |
 | `--docker-timeout` | `120`           | Seconds to wait for each Docker API call, such as creating the container. Falls back to the `DOCKER_CLIENT_TIMEOUT` environment variable. |
@@ -145,6 +154,7 @@ The GitHub Action supports the following inputs:
 | `image`       | No       |           | Container image to use, including tag (e.g., `posit/connect:2025.12.0`). Overrides `version`. |
 | `config-file` | No       |           | Path to rstudio-connect.gcfg configuration file                                               |
 | `port`        | No       | `3939`    | Port to map the Connect container to. If not given and 3939 is in use, a free port is chosen. The `CONNECT_SERVER` output has the port in use. |
+| `skip-bootstrap` | No | `false` | Start Connect without requesting an API key. |
 | `quiet`       | No       | `false`   | Suppress image pull progress and the Connect logs shown while Connect starts                  |
 | `docker-timeout` | No    | `120`     | Seconds to wait for each Docker API call, such as creating the container                      |
 | `env`         | No       |           | Environment variables to pass to Docker container (one per line, format: KEY=VALUE)           |
@@ -157,7 +167,7 @@ When no `command` is provided (start-only mode), the action sets these outputs:
 
 | Output            | Description                              |
 |-------------------|------------------------------------------|
-| `CONNECT_API_KEY` | Connect API key for authentication       |
+| `CONNECT_API_KEY` | Connect API key for authentication. Omitted when `skip-bootstrap` is true. |
 | `CONNECT_SERVER`  | Connect server URL (e.g., `http://localhost:3939`) |
 | `CONTAINER_ID`    | Docker container ID (use with `stop` input to stop the container) |
 
@@ -200,7 +210,7 @@ Unlike the CLI, the GitHub Action automatically wraps commands in `bash -c`, so 
       echo "Deployment complete"
 ```
 
-The `$CONNECT_API_KEY` and `$CONNECT_SERVER` environment variables are available within your commands.
+By default, the `$CONNECT_API_KEY` and `$CONNECT_SERVER` environment variables are available within your commands.
 
 **Note:** For single-line commands with special characters (like `$` or quotes), wrap the entire command in single quotes to prevent YAML parsing issues:
 

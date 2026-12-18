@@ -614,27 +614,62 @@ def test_stop_mode_signals_connect():
     )
 
 
-def test_command_mode_signals_connect_after_command():
+def run_ready_connect(*args):
     client = MagicMock()
     container = client.containers.create.return_value
+    container.id = "test-container"
     container.exec_run.return_value = (0, b"")
+    stdout = io.StringIO()
     with tempfile.NamedTemporaryFile(suffix=".lic") as license_file:
-        argv = ["with-connect", "--license", license_file.name, "--", "true"]
+        argv = ["with-connect", "--license", license_file.name, "--port", "4567", *args]
         with (
             patch.object(sys, "argv", argv),
-            patch.object(main.docker, "from_env", return_value=client),
+            patch.dict(os.environ, CONNECT_API_KEY="ambient"),
+            patch.object(main, "docker_client", return_value=client),
             patch.object(main, "ensure_image"),
             patch.object(main, "is_port_open", return_value=True),
-            patch.object(main, "wait_for_http_server", return_value=True),
-            patch.object(main, "get_api_key", return_value="key"),
-            patch.object(main.subprocess, "run", return_value=Mock(returncode=0)),
+            patch.object(main, "wait_for_http_server", return_value=True) as ready,
+            patch.object(main, "get_api_key", return_value="key") as bootstrap,
+            patch.object(main.subprocess, "run", return_value=Mock(returncode=0)) as command,
             redirect_stderr(io.StringIO()),
+            redirect_stdout(stdout),
         ):
             assert main.run() == 0
 
-    container.exec_run.assert_called_once_with(
+    ready.assert_called_once()
+    return client.containers.create, bootstrap, command, stdout.getvalue()
+
+
+def test_command_mode_signals_connect_after_command():
+    create, bootstrap, command, _ = run_ready_connect("--", "true")
+    bootstrap.assert_called_once()
+    assert command.call_args.kwargs["env"]["CONNECT_API_KEY"] == "key"
+    create.return_value.exec_run.assert_called_once_with(
         ["pkill", "-TERM", "-f", main.CONNECT_PROCESS_PATTERN]
     )
+
+
+def test_skip_bootstrap_start_only():
+    create, bootstrap, command, stdout = run_ready_connect("--skip-bootstrap", "-e", "CUSTOM=yes")
+    bootstrap.assert_not_called()
+    command.assert_not_called()
+    assert create.call_args.kwargs["environment"] == {
+        "CONNECT_LOGGING_SERVICELOG": "STDOUT",
+        "CONNECT_LOGGING_SERVICELOGLEVEL": "INFO",
+        "CUSTOM": "yes",
+    }
+    assert stdout.splitlines() == ["CONNECT_SERVER=http://localhost:4567", "CONTAINER_ID=test-container"]
+    create.return_value.exec_run.assert_not_called()
+
+
+def test_skip_bootstrap_command():
+    create, bootstrap, command, stdout = run_ready_connect("--skip-bootstrap", "--", "true")
+    bootstrap.assert_not_called()
+    env = command.call_args.kwargs["env"]
+    assert env["CONNECT_SERVER"] == "http://localhost:4567"
+    assert "CONNECT_API_KEY" not in env
+    assert stdout == ""
+    create.return_value.exec_run.assert_called_once()
 
 
 def test_stop_connect_container_falls_back_when_connect_not_signaled():
@@ -1403,6 +1438,12 @@ if __name__ == "__main__":
 
     test_stop_mode_signals_connect()
     print("✓ test_stop_mode_signals_connect passed")
+
+    test_skip_bootstrap_start_only()
+    print("✓ test_skip_bootstrap_start_only passed")
+
+    test_skip_bootstrap_command()
+    print("✓ test_skip_bootstrap_command passed")
 
     test_command_mode_signals_connect_after_command()
     print("✓ test_command_mode_signals_connect_after_command passed")
