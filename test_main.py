@@ -4,6 +4,7 @@ import hmac
 import io
 import json
 import os
+import re
 import urllib.error
 import subprocess
 import sys
@@ -221,6 +222,20 @@ def test_container_env_forces_service_log_to_stdout():
     assert env["CONNECT_BOOTSTRAP_SECRETKEY"] == "secret"
     assert env["CONNECT_LOGGING_SERVICELOG"] == "STDOUT"
     assert env["CONNECT_LOGGING_SERVICELOGLEVEL"] == "INFO"
+
+
+def test_container_env_allows_provisioning_confirmed_users():
+    env = main.build_container_env("secret", None)
+    assert env["CONNECT_SERVER_ALLOWCONFIRMEDUSERS"] == "true"
+
+
+def test_container_env_preserves_custom_confirmation_policy():
+    env = main.build_container_env("secret", None, custom_config=True)
+    assert "CONNECT_SERVER_ALLOWCONFIRMEDUSERS" not in env
+    env = main.build_container_env(
+        "secret", ["CONNECT_SERVER_ALLOWCONFIRMEDUSERS=true"], custom_config=True
+    )
+    assert env["CONNECT_SERVER_ALLOWCONFIRMEDUSERS"] == "true"
 
 
 def test_container_env_user_vars_override_defaults():
@@ -599,27 +614,62 @@ def test_stop_mode_signals_connect():
     )
 
 
-def test_command_mode_signals_connect_after_command():
+def run_ready_connect(*args):
     client = MagicMock()
     container = client.containers.create.return_value
+    container.id = "test-container"
     container.exec_run.return_value = (0, b"")
+    stdout = io.StringIO()
     with tempfile.NamedTemporaryFile(suffix=".lic") as license_file:
-        argv = ["with-connect", "--license", license_file.name, "--", "true"]
+        argv = ["with-connect", "--license", license_file.name, "--port", "4567", *args]
         with (
             patch.object(sys, "argv", argv),
-            patch.object(main.docker, "from_env", return_value=client),
+            patch.dict(os.environ, CONNECT_API_KEY="ambient"),
+            patch.object(main, "docker_client", return_value=client),
             patch.object(main, "ensure_image"),
             patch.object(main, "is_port_open", return_value=True),
-            patch.object(main, "wait_for_http_server", return_value=True),
-            patch.object(main, "get_api_key", return_value="key"),
-            patch.object(main.subprocess, "run", return_value=Mock(returncode=0)),
+            patch.object(main, "wait_for_http_server", return_value=True) as ready,
+            patch.object(main, "get_api_key", return_value="key") as bootstrap,
+            patch.object(main.subprocess, "run", return_value=Mock(returncode=0)) as command,
             redirect_stderr(io.StringIO()),
+            redirect_stdout(stdout),
         ):
             assert main.run() == 0
 
-    container.exec_run.assert_called_once_with(
+    ready.assert_called_once()
+    return client.containers.create, bootstrap, command, stdout.getvalue()
+
+
+def test_command_mode_signals_connect_after_command():
+    create, bootstrap, command, _ = run_ready_connect("--", "true")
+    bootstrap.assert_called_once()
+    assert command.call_args.kwargs["env"]["CONNECT_API_KEY"] == "key"
+    create.return_value.exec_run.assert_called_once_with(
         ["pkill", "-TERM", "-f", main.CONNECT_PROCESS_PATTERN]
     )
+
+
+def test_skip_bootstrap_start_only():
+    create, bootstrap, command, stdout = run_ready_connect("--skip-bootstrap", "-e", "CUSTOM=yes")
+    bootstrap.assert_not_called()
+    command.assert_not_called()
+    assert create.call_args.kwargs["environment"] == {
+        "CONNECT_LOGGING_SERVICELOG": "STDOUT",
+        "CONNECT_LOGGING_SERVICELOGLEVEL": "INFO",
+        "CUSTOM": "yes",
+    }
+    assert stdout.splitlines() == ["CONNECT_SERVER=http://localhost:4567", "CONTAINER_ID=test-container"]
+    create.return_value.exec_run.assert_not_called()
+
+
+def test_skip_bootstrap_command():
+    create, bootstrap, command, stdout = run_ready_connect("--skip-bootstrap", "--", "true")
+    bootstrap.assert_not_called()
+    env = command.call_args.kwargs["env"]
+    assert env["CONNECT_SERVER"] == "http://localhost:4567"
+    assert "CONNECT_API_KEY" not in env
+    assert stdout == ""
+    create.return_value.exec_run.assert_called_once()
 
 
 def test_stop_connect_container_falls_back_when_connect_not_signaled():
@@ -713,6 +763,133 @@ def test_post_bootstrap_raises_on_other_errors():
     # A non-404 error should not trigger the experimental fallback
     assert urlopen.call_count == 1
 
+
+def test_bootstrap_principal_provisions_deployment_key():
+    user_guid = "12345678-1234-1234-1234-123456789abc"
+    responses = [
+        {"api_key": "bootstrap-key", "expires": "2026-12-09T18:00:00Z"},
+        {"authentication": {"external_user_id": False, "external_user_search": False}},
+        {"guid": user_guid},
+        {"key": "deployment-key"},
+    ]
+    with patch("urllib.request.urlopen") as urlopen:
+        urlopen.side_effect = [io.BytesIO(json.dumps(response).encode()) for response in responses]
+        api_key = main.get_api_key("c2VjcmV0", MagicMock(), "http://localhost:3939")
+
+    assert api_key == "deployment-key"
+    bootstrap, settings, user, key = [call.args[0] for call in urlopen.call_args_list]
+    assert bootstrap.full_url == "http://localhost:3939/__api__/v1/bootstrap"
+    assert settings.full_url == "http://localhost:3939/__api__/server_settings"
+    assert settings.get_header("Authorization") == "Key bootstrap-key"
+    assert user.full_url == "http://localhost:3939/__api__/v1/users"
+    assert key.full_url == f"http://localhost:3939/__api__/v1/users/{user_guid}/keys"
+    for request in (user, key):
+        assert request.get_method() == "POST"
+        assert request.get_header("Authorization") == "Key bootstrap-key"
+        assert request.get_header("Content-type") == "application/json"
+    account = json.loads(user.data)
+    assert re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.]{2,63}", account["username"])
+    assert account["password"]
+    assert account["__confirmed"] is True
+    assert account["user_role"] == "administrator"
+    assert "external_id" not in account
+    assert json.loads(key.data) == {"name": "with-connect"}
+
+
+def test_bootstrap_principal_provisions_external_id_when_required():
+    responses = [
+        {"authentication": {"external_user_id": True, "external_user_search": False}},
+        {"guid": "user-guid"},
+        {"key": "user-key"},
+    ]
+    with patch("urllib.request.urlopen") as urlopen:
+        urlopen.side_effect = [io.BytesIO(json.dumps(response).encode()) for response in responses]
+        assert main.create_deployment_key("http://localhost:3939", "bootstrap-key") == "user-key"
+    account = json.loads(urlopen.call_args_list[1].args[0].data)
+    assert account["external_id"]
+    assert account["external_id"] != account["username"]
+
+
+def test_bootstrap_principal_rejects_external_user_search():
+    responses = [
+        {"api_key": "bootstrap-key", "expires": "2026-12-09T18:00:00Z"},
+        {"authentication": {"external_user_id": True, "external_user_search": True}},
+    ]
+    container = MagicMock()
+    container.logs.return_value = b""
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[io.BytesIO(json.dumps(response).encode()) for response in responses],
+    ) as urlopen:
+        try:
+            main.get_api_key("c2VjcmV0", container, "http://localhost:3939")
+        except RuntimeError as e:
+            assert "requires an existing external user" in str(e)
+        else:
+            raise AssertionError("Expected external search to be rejected")
+    assert urlopen.call_count == 2
+
+
+def test_bootstrap_principal_rejects_missing_authentication_capabilities():
+    with patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"authentication": {}}')) as urlopen:
+        try:
+            main.create_deployment_key("http://localhost:3939", "bootstrap-key")
+        except RuntimeError as e:
+            assert "missing authentication capabilities" in str(e)
+        else:
+            raise AssertionError("Expected missing capabilities to be rejected")
+    assert urlopen.call_count == 1
+
+
+def test_bootstrap_principal_explains_user_creation_failure():
+    settings = b'{"authentication": {"external_user_id": false, "external_user_search": false}}'
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[io.BytesIO(settings), _http_error("http://localhost:3939/__api__/v1/users", 400)],
+    ):
+        try:
+            main.create_deployment_key("http://localhost:3939", "bootstrap-key")
+        except RuntimeError as e:
+            assert "Server.AllowConfirmedUsers" in str(e)
+        else:
+            raise AssertionError("Expected Connect to refuse the deployment user")
+
+
+def test_legacy_bootstrap_returns_existing_user_key():
+    response = io.BytesIO(b'{"api_key": "legacy-key"}')
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[_http_error("u", 404), response],
+    ) as urlopen:
+        assert main.get_api_key("c2VjcmV0", MagicMock(), "http://localhost:3939") == "legacy-key"
+
+    assert [call.args[0].full_url for call in urlopen.call_args_list] == [
+        "http://localhost:3939/__api__/v1/bootstrap",
+        "http://localhost:3939/__api__/v1/experimental/bootstrap",
+    ]
+
+
+def test_bootstrap_principal_fails_if_connect_refuses_the_deployment_key():
+    server_url = "http://localhost:3939"
+    key_path = "v1/users/12345678-1234-1234-1234-123456789abc/keys"
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[
+            io.BytesIO(b'{"api_key": "bootstrap-key", "expires": "2026-12-09T18:00:00Z"}'),
+            io.BytesIO(b'{"authentication": {"external_user_id": false, "external_user_search": false}}'),
+            io.BytesIO(b'{"guid": "12345678-1234-1234-1234-123456789abc"}'),
+            _http_error(f"{server_url}/__api__/{key_path}", 403),
+        ],
+    ) as urlopen:
+        try:
+            main.get_api_key("c2VjcmV0", MagicMock(), server_url)
+        except RuntimeError as e:
+            assert f"HTTP 403 from {key_path}" in str(e)
+            assert "Authentication.AdminsCanIssueAPIKeys" in str(e)
+        else:
+            raise AssertionError("Expected Connect to refuse the deployment key")
+
+    assert urlopen.call_count == 4
 
 CONNECT_402_PAGE = b"""<!DOCTYPE html>
 <html>
@@ -1163,6 +1340,12 @@ if __name__ == "__main__":
     test_container_env_forces_service_log_to_stdout()
     print("✓ test_container_env_forces_service_log_to_stdout passed")
 
+    test_container_env_allows_provisioning_confirmed_users()
+    print("✓ test_container_env_allows_provisioning_confirmed_users passed")
+
+    test_container_env_preserves_custom_confirmation_policy()
+    print("✓ test_container_env_preserves_custom_confirmation_policy passed")
+
     test_container_env_user_vars_override_defaults()
     print("✓ test_container_env_user_vars_override_defaults passed")
 
@@ -1256,6 +1439,12 @@ if __name__ == "__main__":
     test_stop_mode_signals_connect()
     print("✓ test_stop_mode_signals_connect passed")
 
+    test_skip_bootstrap_start_only()
+    print("✓ test_skip_bootstrap_start_only passed")
+
+    test_skip_bootstrap_command()
+    print("✓ test_skip_bootstrap_command passed")
+
     test_command_mode_signals_connect_after_command()
     print("✓ test_command_mode_signals_connect_after_command passed")
 
@@ -1277,6 +1466,26 @@ if __name__ == "__main__":
     test_post_bootstrap_raises_on_other_errors()
     print("✓ test_post_bootstrap_raises_on_other_errors passed")
 
+    test_bootstrap_principal_provisions_deployment_key()
+    print("✓ test_bootstrap_principal_provisions_deployment_key passed")
+
+    test_bootstrap_principal_provisions_external_id_when_required()
+    print("✓ test_bootstrap_principal_provisions_external_id_when_required passed")
+
+    test_bootstrap_principal_rejects_external_user_search()
+    print("✓ test_bootstrap_principal_rejects_external_user_search passed")
+
+    test_bootstrap_principal_rejects_missing_authentication_capabilities()
+    print("✓ test_bootstrap_principal_rejects_missing_authentication_capabilities passed")
+
+    test_bootstrap_principal_explains_user_creation_failure()
+    print("✓ test_bootstrap_principal_explains_user_creation_failure passed")
+
+    test_legacy_bootstrap_returns_existing_user_key()
+    print("✓ test_legacy_bootstrap_returns_existing_user_key passed")
+
+    test_bootstrap_principal_fails_if_connect_refuses_the_deployment_key()
+    print("✓ test_bootstrap_principal_fails_if_connect_refuses_the_deployment_key passed")
     test_post_bootstrap_402_is_a_license_error()
     print("✓ test_post_bootstrap_402_is_a_license_error passed")
 

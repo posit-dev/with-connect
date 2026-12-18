@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -39,15 +40,18 @@ DOCKER_TIMEOUT_ENV = "DOCKER_CLIENT_TIMEOUT"
 DESCRIPTION = """\
 Starts Posit Connect in Docker and waits until it is ready.
 
-With no command, prints CONNECT_API_KEY, CONNECT_SERVER and CONTAINER_ID
+With no command, prints CONNECT_SERVER and CONTAINER_ID
 as KEY=value lines on stdout and leaves the container running.
 Stop it later with: with-connect --stop CONTAINER_ID
 Progress and errors go to stderr.
 
-With "-- COMMAND", runs COMMAND with CONNECT_API_KEY and CONNECT_SERVER
-set, then stops the container and exits with the command's exit code.
+With "-- COMMAND", runs COMMAND with CONNECT_SERVER set, then stops the
+container and exits with the command's exit code.
 If COMMAND can't be found, exits with code 127 (126 if it isn't
-executable) without starting Connect."""
+executable) without starting Connect.
+
+By default, also prints CONNECT_API_KEY or sets it for COMMAND.
+With --skip-bootstrap, omits CONNECT_API_KEY in both modes."""
 
 EPILOG = """\
 examples:
@@ -113,6 +117,11 @@ def parse_args():
         action="append",
         dest="env_vars",
         help="Environment variables to pass to Docker container (format: KEY=VALUE)",
+    )
+    parser.add_argument(
+        "--skip-bootstrap",
+        action="store_true",
+        help="Wait for Connect to start without creating a user or supplying CONNECT_API_KEY",
     )
     parser.add_argument(
         "--quiet",
@@ -341,7 +350,9 @@ def parse_image_spec(image: str) -> tuple[str, str, bool]:
         return (image, "latest", True)
 
 
-def build_container_env(bootstrap_secret: str, env_vars: list[str] | None) -> dict[str, str]:
+def build_container_env(
+    bootstrap_secret: str | None, env_vars: list[str] | None, *, custom_config: bool = False
+) -> dict[str, str]:
     """
     Build the container environment: bootstrap and logging settings first,
     then user-provided KEY=VALUE env vars, which override them.
@@ -353,12 +364,15 @@ def build_container_env(bootstrap_secret: str, env_vars: list[str] | None) -> di
     precedence over the config file.
     """
     container_env = {
-        # "CONNECT_TENSORFLOW_ENABLED": "false",
-        "CONNECT_BOOTSTRAP_ENABLED": "true",
-        "CONNECT_BOOTSTRAP_SECRETKEY": bootstrap_secret,
         "CONNECT_LOGGING_SERVICELOG": "STDOUT",
         "CONNECT_LOGGING_SERVICELOGLEVEL": "INFO",
     }
+    if bootstrap_secret is not None:
+        container_env["CONNECT_BOOTSTRAP_ENABLED"] = "true"
+        container_env["CONNECT_BOOTSTRAP_SECRETKEY"] = bootstrap_secret
+        if not custom_config:
+            # The deployment user must be confirmed before Connect can issue its key.
+            container_env["CONNECT_SERVER_ALLOWCONFIRMEDUSERS"] = "true"
     if env_vars:
         for env_var in env_vars:
             if "=" in env_var:
@@ -494,7 +508,9 @@ def run() -> int:
         base_image, tag = get_docker_tag(args.version)
     image_name = f"{base_image}:{tag}"
 
-    bootstrap_secret = base64.b64encode(os.urandom(32)).decode("utf-8")
+    bootstrap_secret = None
+    if not args.skip_bootstrap:
+        bootstrap_secret = base64.b64encode(os.urandom(32)).decode("utf-8")
 
     ensure_image(client, base_image, tag, args.version, args.quiet)
 
@@ -517,7 +533,9 @@ def run() -> int:
             )
         )
 
-    container_env = build_container_env(bootstrap_secret, args.env_vars)
+    container_env = build_container_env(
+        bootstrap_secret, args.env_vars, custom_config=bool(args.config)
+    )
     port = args.port
     if port is None and is_port_free(DEFAULT_PORT):
         port = DEFAULT_PORT
@@ -585,17 +603,19 @@ def run() -> int:
                 )
             )
 
-        api_key = get_api_key(bootstrap_secret, container, server_url, startup_logs)
+        api_key = None
+        if bootstrap_secret is not None:
+            api_key = get_api_key(bootstrap_secret, container, server_url, startup_logs)
 
         # Execute user command if provided
         exit_code = 0
         if args.command:
             try:
-                env = {
-                    **os.environ,
-                    "CONNECT_API_KEY": api_key,
-                    "CONNECT_SERVER": server_url,
-                }
+                env = {**os.environ, "CONNECT_SERVER": server_url}
+                if api_key is None:
+                    env.pop("CONNECT_API_KEY", None)
+                else:
+                    env["CONNECT_API_KEY"] = api_key
                 result = subprocess.run(args.command, check=True, env=env)
                 exit_code = result.returncode
             except subprocess.CalledProcessError as e:
@@ -608,7 +628,8 @@ def run() -> int:
                 exit_code = 126
         else:
             # Start-only mode: output credentials and keep container running
-            print(f"CONNECT_API_KEY={api_key}")
+            if api_key is not None:
+                print(f"CONNECT_API_KEY={api_key}")
             print(f"CONNECT_SERVER={server_url}")
             print(f"CONTAINER_ID={container.id}")
             stop_container = False
@@ -898,6 +919,70 @@ def post_bootstrap(server_url: str, token: str) -> dict:
     raise AssertionError("unreachable")
 
 
+def create_deployment_key(server_url: str, bootstrap_key: str) -> str:
+    """Create a confirmed administrator and return its API key."""
+    def request_json(path: str, body: dict[str, str | bool] | None = None) -> dict:
+        request = urllib.request.Request(
+            f"{server_url.rstrip('/')}/__api__/{path}",
+            data=json.dumps(body).encode("utf-8") if body is not None else None,
+            headers={
+                "Authorization": f"Key {bootstrap_key}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = json.loads(response.read())
+        except urllib.error.HTTPError as e:
+            e.close()
+            hint = ""
+            if path.endswith("/keys") and e.code == 403:
+                hint = " Check Authentication.AdminsCanIssueAPIKeys."
+            elif path == "v1/users" and e.code == 400:
+                hint = " Check the authentication provider and Server.AllowConfirmedUsers."
+            raise RuntimeError(f"HTTP {e.code} from {path}.{hint}") from e
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Unexpected response from {path}")
+        return payload
+
+    def post(path: str, body: dict[str, str | bool], response_field: str) -> str:
+        value = request_json(path, body).get(response_field)
+        if not isinstance(value, str) or not value:
+            raise RuntimeError(f"Response from {path} is missing {response_field}")
+        return value
+
+    auth = request_json("server_settings").get("authentication")
+    if not isinstance(auth, dict) or any(
+        not isinstance(auth.get(field), bool)
+        for field in ("external_user_id", "external_user_search")
+    ):
+        raise RuntimeError("Server settings are missing authentication capabilities")
+    if auth["external_user_search"]:
+        raise RuntimeError(
+            "The authentication provider requires an existing external user; "
+            "with-connect cannot create a deployment user automatically"
+        )
+
+    username = f"with_connect_{secrets.token_hex(6)}"
+    user = {
+        "username": username,
+        "first_name": "with-connect",
+        "email": f"{username}@example.invalid",
+        "user_role": "administrator",
+        "password": secrets.token_urlsafe(32),
+        "__confirmed": True,
+    }
+    if auth["external_user_id"]:
+        user["external_id"] = secrets.token_urlsafe(32)
+    user_guid = post(
+        "v1/users",
+        user,
+        "guid",
+    )
+    return post(f"v1/users/{user_guid}/keys", {"name": "with-connect"}, "key")
+
+
 def get_api_key(
     bootstrap_secret: str,
     container,
@@ -907,9 +992,9 @@ def get_api_key(
     """
     Bootstrap Connect and retrieve an API key.
 
-    Uses Connect's bootstrap endpoint with a JWT generated from the bootstrap
-    secret to create and retrieve an API key. This key is used to authenticate
-    commands run against the Connect instance. Requires Connect 2022.10.0+.
+    A legacy response already contains a user key. An expiry in the response
+    identifies a bootstrap principal key, which can provision a deployment user.
+    Requires Connect 2022.10.0+.
     On failure, prints the container logs not already shown by startup_logs.
     """
     if startup_logs is None:
@@ -920,8 +1005,10 @@ def get_api_key(
         response = post_bootstrap(server_url, make_bootstrap_jwt(secret_bytes))
 
         api_key = response.get("api_key") if isinstance(response, dict) else None
-        if not api_key:
-            raise RuntimeError(f"Bootstrap returned unexpected response: {response}")
+        if not isinstance(api_key, str) or not api_key:
+            raise RuntimeError("Bootstrap response is missing api_key")
+        if "expires" in response:
+            return create_deployment_key(server_url, api_key)
         return api_key
     except LicenseError:
         startup_logs.dump()
