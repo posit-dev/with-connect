@@ -40,15 +40,18 @@ DOCKER_TIMEOUT_ENV = "DOCKER_CLIENT_TIMEOUT"
 DESCRIPTION = """\
 Starts Posit Connect in Docker and waits until it is ready.
 
-With no command, prints CONNECT_API_KEY, CONNECT_SERVER and CONTAINER_ID
+With no command, prints CONNECT_SERVER and CONTAINER_ID
 as KEY=value lines on stdout and leaves the container running.
 Stop it later with: with-connect --stop CONTAINER_ID
 Progress and errors go to stderr.
 
-With "-- COMMAND", runs COMMAND with CONNECT_API_KEY and CONNECT_SERVER
-set, then stops the container and exits with the command's exit code.
+With "-- COMMAND", runs COMMAND with CONNECT_SERVER set, then stops the
+container and exits with the command's exit code.
 If COMMAND can't be found, exits with code 127 (126 if it isn't
-executable) without starting Connect."""
+executable) without starting Connect.
+
+By default, also prints CONNECT_API_KEY or sets it for COMMAND.
+With --skip-bootstrap, omits CONNECT_API_KEY in both modes."""
 
 EPILOG = """\
 examples:

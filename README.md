@@ -38,8 +38,8 @@ This will:
 1. Pull the specified Posit Connect Docker image
 2. Start a container with your license file mounted
 3. Wait for Connect to start
-4. Bootstrap and retrieve an API key
-5. Stop the container
+4. Print `CONNECT_SERVER`, `CONTAINER_ID`, and, unless you use `--skip-bootstrap`, `CONNECT_API_KEY`
+5. Leave the container running until you run `with-connect --stop CONTAINER_ID` with the printed ID
 
 ### Running Commands
 
